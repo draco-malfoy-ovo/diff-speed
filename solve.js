@@ -53,29 +53,44 @@ function intern(text, starts, n, map, ids, base) {
  *
  * The reference keeps a linked list of run components per frontier path, which is where its time
  * goes. Here only the frontier endpoints are kept: one flat Int32Array holding every depth's V
- * array back to back, each depth's row padded with a -2 slot at both ends (depth d's diagonals
+ * array back to back, each depth's row padded with an empty slot at both ends (depth d's diagonals
  * k = -d..d in steps of 2 sit at offsets (k + d) / 2 + 1 from index d(d + 5)/2), so the two
- * predecessor reads in the step are always in bounds and a diagonal no path reaches reads as -2.
- * The winning path is then rebuilt backwards from the end: at each depth the same candidate
- * comparison that chose the forward step, applied to the stored endpoints of the depth before,
- * names the predecessor, and the step's snake length is the gap between the two endpoints. Same
- * search, same tie-break, same first path to the end — a fraction of the bookkeeping.
+ * predecessor reads in the step are always in bounds and a diagonal no path reaches reads as empty.
+ * Endpoints are stored as x + 2 in a zero-filled array, so "empty" is 0 and no fill pass is paid.
+ * The step walks the previous row with running pointers — each endpoint is read once, in order —
+ * and the snake compares against copies of the two slices closed by two different sentinel ids,
+ * so it needs no bounds checks. The winning path is then rebuilt backwards from the end: at each
+ * depth the same candidate comparison that chose the forward step, applied to the stored endpoints
+ * of the depth before, names the predecessor, and the step's snake length is the gap between the
+ * two endpoints. Same search, same tie-break, same first path to the end — a fraction of the
+ * bookkeeping.
  */
 function middleRuns(oldIds, newIds, oldOff, newOff, oldLen, newLen) {
   const maxEdit = oldLen + newLen;
-  const NONE = -2;
+  // V rows are zero-filled: a stored value of 0 means "no path", anything else is x + 2
+  // (x itself is >= -1). Zero-filled typed arrays cost no fill pass, and growth copies stay cheap.
   const rowBase = (d) => (d * (d + 5)) / 2;
-  let dCap = 1024;
-  let V = new Int32Array(rowBase(dCap + 1)).fill(NONE);
+  let dCap = 4096;
+  let V = new Int32Array(rowBase(dCap + 1));
+
+  // The middle slices, copied into arrays one slot longer and closed by two different sentinel
+  // ids (-1 and -2, which no real line id can be): the snake then stops on the first mismatch
+  // with no bounds checks, because a sentinel never equals a line id or the other sentinel.
+  const A = new Int32Array(oldLen + 1);
+  A.set(oldIds.subarray(oldOff, oldOff + oldLen));
+  A[oldLen] = -1;
+  const B = new Int32Array(newLen + 1);
+  B.set(newIds.subarray(newOff, newOff + newLen));
+  B[newLen] = -2;
 
   // d = 0: the initial path and its snake.
   let x = -1;
   let y = -1;
-  while (x + 1 < oldLen && y + 1 < newLen && oldIds[oldOff + x + 1] === newIds[newOff + y + 1]) {
+  while (A[x + 1] === B[y + 1]) {
     x++;
     y++;
   }
-  V[1] = x;
+  V[1] = x + 2;
   let finalD = -1;
   let finalK = 0;
   if (x + 1 >= oldLen && y + 1 >= newLen) {
@@ -83,34 +98,40 @@ function middleRuns(oldIds, newIds, oldOff, newOff, oldLen, newLen) {
   } else {
     outer: for (let d = 1; d <= maxEdit; d++) {
       if (d > dCap) {
-        const bigger = new Int32Array(rowBase(2 * dCap + 1)).fill(NONE);
+        const bigger = new Int32Array(rowBase(2 * dCap + 1));
         bigger.set(V.subarray(0, rowBase(dCap + 1)));
         V = bigger;
         dCap *= 2;
       }
       const prevBase = rowBase(d - 1);
-      const base = rowBase(d);
-      for (let j = 0; j <= d; j++) {
-        const k = 2 * j - d;
-        const remX = V[prevBase + j];
-        const addX = V[prevBase + j + 1];
-        const canRemove = remX !== NONE && remX + 1 < oldLen;
-        const canAdd = addX !== NONE && addX - k < newLen;
-        if (!canRemove && !canAdd) continue;
-        const byDeletion = canRemove ? remX + 1 : -2;
-        const byInsertion = canAdd ? addX : -2;
-        x = byDeletion >= byInsertion ? remX + 1 : addX;
-        y = x - k;
-        while (x + 1 < oldLen && y + 1 < newLen && oldIds[oldOff + x + 1] === newIds[newOff + y + 1]) {
-          x++;
-          y++;
+      // Walking pointers instead of index arithmetic: the right predecessor of diagonal j is
+      // the left predecessor of diagonal j + 1, so each stored endpoint is read once, in order.
+      let readIdx = prevBase + 1;
+      let writeIdx = prevBase + d + 3;
+      let addStored = V[readIdx];
+      let remStored = V[prevBase];
+      for (let j = 0, k = -d; j <= d; j++, k += 2) {
+        const canRemove = remStored !== 0 && remStored - 1 < oldLen;
+        const canAdd = addStored !== 0 && addStored - 2 - k < newLen;
+        if (canRemove || canAdd) {
+          const byDeletion = canRemove ? remStored - 1 : -2;
+          const byInsertion = canAdd ? addStored - 2 : -2;
+          x = byDeletion >= byInsertion ? remStored - 1 : addStored - 2;
+          y = x - k;
+          while (A[x + 1] === B[y + 1]) {
+            x++;
+            y++;
+          }
+          V[writeIdx] = x + 2;
+          if (x + 1 >= oldLen && y + 1 >= newLen) {
+            finalD = d;
+            finalK = k;
+            break outer;
+          }
         }
-        V[base + 1 + j] = x;
-        if (x + 1 >= oldLen && y + 1 >= newLen) {
-          finalD = d;
-          finalK = k;
-          break outer;
-        }
+        writeIdx++;
+        remStored = addStored;
+        addStored = V[++readIdx];
       }
     }
   }
@@ -121,25 +142,25 @@ function middleRuns(oldIds, newIds, oldOff, newOff, oldLen, newLen) {
   const segCounts = [];
   let d = finalD;
   let k = finalK;
-  x = V[rowBase(d) + 1 + (k + d) / 2];
+  x = V[rowBase(d) + 1 + (k + d) / 2] - 2;
   while (d > 0) {
     const prevBase = rowBase(d - 1);
     const j = (k + d) / 2;
-    const remX = V[prevBase + j];
-    const addX = V[prevBase + j + 1];
-    const canRemove = remX !== NONE && remX + 1 < oldLen;
-    const canAdd = addX !== NONE && addX - k < newLen;
-    const byDeletion = canRemove ? remX + 1 : -2;
-    const byInsertion = canAdd ? addX : -2;
+    const remStored = V[prevBase + j];
+    const addStored = V[prevBase + j + 1];
+    const canRemove = remStored !== 0 && remStored - 1 < oldLen;
+    const canAdd = addStored !== 0 && addStored - 2 - k < newLen;
+    const byDeletion = canRemove ? remStored - 1 : -2;
+    const byInsertion = canAdd ? addStored - 2 : -2;
     let move;
     let predX;
     if (byDeletion >= byInsertion) {
       move = DEL;
-      predX = remX;
+      predX = remStored - 2;
       k -= 1;
     } else {
       move = INS;
-      predX = addX;
+      predX = addStored - 2;
       k += 1;
     }
     const snakeLen = x - (predX + (move === DEL ? 1 : 0));
